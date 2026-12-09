@@ -7,11 +7,16 @@ Contract
     ``CODES2`` and ``CODES3`` are the accepted code sets.
 
 ``normalize_record(raw, meter=None) -> dict``
-    Returns a fresh mapping with the keys in :data:`SCHEMA`, strings stripped.
+    Returns a fresh mapping with the keys in :data:`SCHEMA`, strings stripped
+    and folded into one canonical spelling.  Malformed rows raise
+    :class:`Rejected` *before* any model state can touch them.
 
 ``ingest_batch(rows, meter=None) -> {"accepted": [record, ...],
 "rejected": [{"index": int, "reason": str}, ...]}``
     Normalises every row once.
+
+One ``ingest_ops`` unit is metered per schema field examined, so a refused row
+only pays for the fields the reader actually touched.
 """
 
 from __future__ import annotations
@@ -22,6 +27,7 @@ CODES2 = frozenset({"NPM", "PYPI", "MAVEN", "CARGO"})
 CODES3 = frozenset({"mit", "apache", "gpl", "unknown"})
 MAX_TIME = 4_102_444_800
 MAX_NUM = 100
+MAX_STR = 64
 
 
 class Rejected(ValueError):
@@ -34,26 +40,73 @@ def bump(meter, key, n=1):
         meter[key] = meter.get(key, 0) + n
 
 
+def _text(raw, name, meter):
+    """Read one string field: present, a real string, non-empty, length-bounded."""
+    if name not in raw:
+        raise Rejected("missing:" + name)
+    value = raw[name]
+    if not isinstance(value, str):
+        raise Rejected("bad:" + name)
+    value = value.strip()
+    if not value or len(value) > MAX_STR:
+        raise Rejected("bad:" + name)
+    return value
+
+
+def _integer(raw, name, meter):
+    """Read one integer field: booleans are not integers here."""
+    if name not in raw:
+        raise Rejected("missing:" + name)
+    value = raw[name]
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise Rejected("bad:" + name)
+    return value
+
+
 def normalize_record(raw, meter=None):
-    """Check the shape of one raw row and copy its fields through."""
+    """Check the shape of one raw row and canonicalise its spelling."""
     if not isinstance(raw, dict):
-        bump(meter, "ingest_ops", len(SCHEMA) * 3)
+        bump(meter, "ingest_ops")
         raise Rejected("not-a-mapping")
     out = {}
+    # One ingest_ops unit per schema field actually examined.  A rejected row
+    # only pays for the fields touched before the first failure.
     for name in SCHEMA:
         bump(meter, "ingest_ops")
-        if name not in raw:
-            raise Rejected("missing:" + name)
-        bump(meter, "ingest_ops")
-        value = raw[name]
-        if isinstance(value, str):
-            value = value.strip()
-        elif not isinstance(value, int):
-            raise Rejected("bad:" + name)
-        bump(meter, "ingest_ops")
-        if isinstance(value, str) and len(value) > 64:
-            raise Rejected("bad:" + name)
-        out[name] = value
+        if name == "cid":
+            out["cid"] = _text(raw, name, meter)
+        elif name == "added":
+            added = _integer(raw, name, meter)
+            if not (0 < added <= MAX_TIME):
+                raise Rejected("bad:added")
+            out["added"] = added
+        elif name == "package":
+            out["package"] = _text(raw, name, meter).lower()
+        elif name == "advisory":
+            advisory = _text(raw, name, meter).lower()
+            if advisory not in CODES1:
+                raise Rejected("bad:advisory")
+            out["advisory"] = advisory
+        elif name == "ecosystem":
+            ecosystem = _text(raw, name, meter).upper()
+            if ecosystem not in CODES2:
+                raise Rejected("bad:ecosystem")
+            out["ecosystem"] = ecosystem
+        elif name == "license":
+            license_ = _text(raw, name, meter).lower()
+            if license_ not in CODES3:
+                raise Rejected("bad:license")
+            out["license"] = license_
+        elif name == "depth":
+            depth = _integer(raw, name, meter)
+            if not (0 <= depth <= MAX_NUM):
+                raise Rejected("bad:depth")
+            out["depth"] = depth
+        else:  # vulnerable
+            vulnerable = _integer(raw, name, meter)
+            if vulnerable not in (0, 1):
+                raise Rejected("bad:vulnerable")
+            out["vulnerable"] = vulnerable
     return out
 
 
